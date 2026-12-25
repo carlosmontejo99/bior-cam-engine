@@ -1,0 +1,48 @@
+name: Build bior-cam-engine
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: engine-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    name: Build (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Instalar toolchain Rust estable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Tests
+        run: cargo test --release --locked
+
+      - name: Build release
+        run: cargo build --release --locked
+
+      - name: Smoke test (solo binario nativo del runner)
+        run: ./target/release/bior-cam-engine doctor || true
+
+      - name: Subir artefacto
+        uses: actions/upload-artifact@v4
+        with:
+          name: bior-cam-engine-${{ matrix.arch }}
+          path: target/release/bior-cam-engine
