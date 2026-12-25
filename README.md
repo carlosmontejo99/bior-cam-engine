@@ -26,8 +26,21 @@ bior-cam-engine convert --in rec.mkv --out rec.procesando.mp4 --encoder h264_rkm
 bior-cam-engine record --out ~/Vídeos/Camera/clip.mp4 --duration 10 \
     [--device /dev/video1] [--size 1920x1080] [--fps 30] \
     [--encoder libx264] [--bitrate 8M] [--audio <fuente-pulse>]
+bior-cam-engine photo --out foto.jpg [--device /dev/video1] [--size 640x480] [--fps 15] [--quality 2]
 bior-cam-engine doctor                  # verifica herramientas del sistema
 ```
+
+### Control de la app abierta (`ctl` / alias `bior-cam-ctl`)
+
+`bior-cam-engine ctl <comando> [args]` (o el symlink `bior-cam-ctl`) envía
+JSON por el socket `$XDG_RUNTIME_DIR/bior-cam-ctl-<uid>.sock` al panel
+B.I.O.R. Cam y expone el 100% de sus funciones: `status`, `devices`, `modes`,
+`controls`, `get`/`set`, `device`, `resolution`, `photo`, `record`, `zoom`,
+`effect`, `mirror`, `grid`, `timestamp`, `bitrate`, `mic`, `photo_quality`,
+`timer`, `codec`, `duration`, `preset`, `fullscreen`, `open`, `settings`,
+`scan <qr|doc> start|stop|capture|save|discard|copy|open-url|save-qr|result`,
+`security on|off|status|sens|cooldown`, `kinect status|on|off|tilt|led|view|
+tracking|snapshot`, `quit`. Respuesta JSON por stdout; exit 0 si `ok=true`.
 
 Salida: `0` ok · `1` error · `2` sonda inválida · `3` grabación fallida.
 `record` graba a un MKV temporal, lo valida con ffprobe (vídeo, duración,

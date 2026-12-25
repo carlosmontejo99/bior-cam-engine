@@ -16,10 +16,14 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 
 const SYSFS_VIDEO: &str = "/sys/class/video4linux";
 const ALLOWED_ENCODERS: &[&str] = &["libx264", "libx265", "h264_rkmpp", "hevc_rkmpp"];
@@ -907,6 +911,166 @@ fn cmd_convert(args: &[String]) -> i32 {
     }
 }
 
+// -------------------------------------------------------------------- photo
+
+fn cmd_photo(args: &[String]) -> i32 {
+    let Some(out) = opt_value(args, "--out") else {
+        eprintln!("uso: bior-cam-engine photo --out <archivo.jpg> [--device /dev/video0] [--size 1920x1080] [--fps 30] [--quality 2]");
+        return 1;
+    };
+    let device = opt_value(args, "--device").cloned().unwrap_or_else(|| "/dev/video0".into());
+    let size = opt_value(args, "--size").cloned().unwrap_or_else(|| "1920x1080".into());
+    let fps = opt_value(args, "--fps").cloned().unwrap_or_else(|| "30".into());
+    let quality = opt_value(args, "--quality").cloned().unwrap_or_else(|| "2".into());
+    if let Some(parent) = Path::new(out).parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = fs::remove_file(out);
+    let status = Command::new("ffmpeg")
+        .args([
+            "-y", "-v", "error", "-f", "v4l2", "-video_size", &size, "-framerate", &fps,
+            "-i", &device, "-frames:v", "1", "-q:v", &quality, out,
+        ])
+        .status();
+    match status {
+        Ok(s) if s.success() && fs::metadata(out).map(|m| m.len() > 0).unwrap_or(false) => {
+            println!("foto guardada: {out}");
+            0
+        }
+        Ok(s) => {
+            let _ = fs::remove_file(out);
+            eprintln!("ffmpeg no generó la foto (estado {s})");
+            1
+        }
+        Err(e) => {
+            eprintln!("no se pudo ejecutar ffmpeg: {e}");
+            1
+        }
+    }
+}
+
+// ---------------------------------------------------------------------- ctl
+
+fn ctl_socket_path() -> PathBuf {
+    use std::os::unix::fs::MetadataExt;
+    let uid = fs::metadata("/proc/self").map(|m| m.uid()).unwrap_or(0);
+    if let Some(dir) = env::var_os("XDG_RUNTIME_DIR") {
+        let cand = Path::new(&dir).join(format!("bior-cam-ctl-{uid}.sock"));
+        if cand.exists() {
+            return cand;
+        }
+    }
+    Path::new("/tmp").join(format!("bior-cam-ctl-{uid}.sock"))
+}
+
+fn build_ctl_request(args: &[String]) -> Result<serde_json::Value, String> {
+    use serde_json::Value;
+    if args.is_empty() {
+        return Err("uso: bior-cam-engine ctl <comando> [argumentos]  (o `bior-cam-ctl <comando> ...`)".into());
+    }
+    let cmd = args[0].to_lowercase();
+    let a = &args[1..];
+    let g = |i: usize| a.get(i).cloned().unwrap_or_default();
+    let v: Value = match cmd.as_str() {
+        "status" | "state" | "devices" | "modes" | "controls" | "photo" | "help" | "commands" | "quit" => {
+            json!({"cmd": cmd})
+        }
+        "device" => json!({"cmd": "device", "device": g(0)}),
+        "resolution" => json!({"cmd": "resolution", "resolution": g(0)}),
+        "get" => json!({"cmd": "get", "control": g(0)}),
+        "set" => json!({"cmd": "set", "controls": a.join(",")}),
+        "record" => json!({"cmd": "record", "action": g(0)}),
+        "zoom" => json!({"cmd": "zoom", "value": g(0)}),
+        "effect" => json!({"cmd": "effect", "effect": a.join(" ")}),
+        "mirror" => json!({"cmd": "mirror", "on": g(0)}),
+        "grid" => json!({"cmd": "grid", "grid": a.join(" ")}),
+        "timestamp" => json!({"cmd": "timestamp", "on": g(0)}),
+        "bitrate" => json!({"cmd": "bitrate", "value": g(0)}),
+        "mic" => json!({"cmd": "mic", "mic": a.join(" ")}),
+        "photo_quality" => json!({"cmd": "photo_quality", "photo_quality": a.join(" ")}),
+        "timer" => json!({"cmd": "timer", "timer": a.join(" ")}),
+        "codec" => json!({"cmd": "codec", "codec": a.join(" ")}),
+        "duration" => json!({"cmd": "duration", "duration": a.join(" ")}),
+        "preset" => json!({"cmd": "preset", "name": g(0)}),
+        "fullscreen" => json!({"cmd": "fullscreen", "on": g(0)}),
+        "open" => json!({"cmd": "open", "target": g(0)}),
+        "settings" => json!({"cmd": "settings", "action": g(0)}),
+        "scan" => {
+            if g(0).eq_ignore_ascii_case("style") {
+                json!({"cmd": "scan", "action": "style", "style": g(1)})
+            } else {
+                json!({"cmd": "scan", "mode": g(0), "action": g(1)})
+            }
+        }
+        "security" => {
+            let act = g(0).to_lowercase();
+            match act.as_str() {
+                "sens" | "cooldown" => json!({"cmd": "security", "action": act, "value": g(1)}),
+                _ => json!({"cmd": "security", "action": act}),
+            }
+        }
+        "kinect" => {
+            let act = g(0).to_lowercase();
+            match act.as_str() {
+                "tilt" | "led" | "view" | "mode" | "tracking" => {
+                    json!({"cmd": "kinect", "action": act, "value": g(1)})
+                }
+                "snapshot" => json!({"cmd": "kinect", "action": "snapshot", "path": g(1)}),
+                _ => json!({"cmd": "kinect", "action": act}),
+            }
+        }
+        other => return Err(format!("comando ctl desconocido: {other}")),
+    };
+    Ok(v)
+}
+
+fn cmd_ctl(args: &[String]) -> i32 {
+    let req = match build_ctl_request(args) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
+    let path = ctl_socket_path();
+    let mut stream = match UnixStream::connect(&path) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!(
+                "no se pudo conectar con B.I.O.R. Cam en {}: {e} (¿está abierta la app?)",
+                path.display()
+            );
+            return 1;
+        }
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+    let line = format!("{}\n", serde_json::to_string(&req).unwrap_or_default());
+    if let Err(e) = stream.write_all(line.as_bytes()) {
+        eprintln!("error enviando petición: {e}");
+        return 1;
+    }
+    let mut reader = BufReader::new(stream);
+    let mut resp = String::new();
+    if let Err(e) = reader.read_line(&mut resp) {
+        eprintln!("error leyendo respuesta: {e}");
+        return 1;
+    }
+    if resp.trim().is_empty() {
+        eprintln!("sin respuesta del panel (¿se cerró la app?)");
+        return 1;
+    }
+    let parsed: serde_json::Value = serde_json::from_str(resp.trim())
+        .unwrap_or_else(|_| serde_json::Value::String(resp.trim().to_string()));
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&parsed).unwrap_or_else(|_| resp.clone())
+    );
+    match parsed.get("ok").and_then(|x| x.as_bool()) {
+        Some(false) => 1,
+        _ => 0,
+    }
+}
+
 // ------------------------------------------------------------------- doctor
 
 fn which(cmd: &str) -> Option<PathBuf> {
@@ -970,6 +1134,16 @@ fn usage() {
          \x20 validate <archivo> [--require-audio]   (JSON, semántica _media_is_valid)\n\
          \x20 convert --in <mkv> --out <mp4> --encoder <enc> [--audio <wav>] [--audio-offset <seg>] [--bitrate <n>] [--fps <n>] [--vf <cadena>] [--preset <p>]\n\
          \x20 record --out <mp4> --duration <seg> [--device /dev/video0] [--size 1920x1080] [--fps 30] [--encoder libx264|libx265|h264_rkmpp|hevc_rkmpp] [--bitrate 8M] [--audio <fuente-pulse>]\n\
+         \x20 photo --out <archivo.jpg> [--device /dev/video0] [--size 1920x1080] [--fps 30] [--quality 2]\n\
+         \x20 ctl <comando> [args]      controla la app abierta al 100% (o como bior-cam-ctl ...)\n\
+         \x20     status | devices | modes | controls | get <c> | set <c>=<v>[,..] | device <i|texto> | resolution <i|etiqueta>\n\
+         \x20     photo | record start|stop|status | zoom <0..100> | effect <i|nombre> | mirror on|off | grid <i>\n\
+         \x20     timestamp on|off | bitrate <mbps> | mic <i|nombre|none> | photo_quality|timer|codec|duration <i|texto>\n\
+         \x20     preset lowlight|reset | fullscreen on|off|toggle | open photos|videos | settings save\n\
+         \x20     scan <qr|doc> start|stop|capture|save|discard|copy|open-url|save-qr|result\n\
+         \x20     security on|off|status|sens <n>|cooldown <s>\n\
+         \x20     kinect status|on|off|tilt <deg>|led <i|nombre>|view <rgb|ir|depth|split|pip>|tracking on|off|snapshot [ruta]\n\
+         \x20     quit\n\
          \x20 doctor\n\
          \n\
          Salida: 0 ok · 1 error · 2 sonda inválida · 3 grabación fallida"
@@ -977,7 +1151,19 @@ fn usage() {
 }
 
 fn main() {
-    let args: Vec<String> = env::args().skip(1).collect();
+    let all: Vec<String> = env::args().collect();
+    let invoked_as = Path::new(all.first().map(|s| s.as_str()).unwrap_or(""))
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let args: Vec<String> = if invoked_as.contains("bior-cam-ctl") {
+        // Alias: `bior-cam-ctl <comando>` equivale a `bior-cam-engine ctl <comando>`.
+        let mut v = vec!["ctl".to_string()];
+        v.extend(all.iter().skip(1).cloned());
+        v
+    } else {
+        all.iter().skip(1).cloned().collect()
+    };
     let code = match args.first().map(|s| s.as_str()) {
         Some("devices") => cmd_devices(&args[1..]),
         Some("modes") => cmd_modes(&args[1..]),
@@ -989,6 +1175,8 @@ fn main() {
         Some("validate") => cmd_validate(&args[1..]),
         Some("convert") => cmd_convert(&args[1..]),
         Some("record") => cmd_record(&args[1..]),
+        Some("photo") => cmd_photo(&args[1..]),
+        Some("ctl") => cmd_ctl(&args[1..]),
         Some("doctor") => cmd_doctor(),
         Some("-h") | Some("--help") | Some("help") => {
             usage();
@@ -1113,6 +1301,25 @@ mod tests {
         assert_eq!(media_ok(&mk(true, false, 5.0), true).1, "sin_audio");
         assert!(!media_ok(&mk(true, false, 0.05), false).0); // <= 0.1 s no vale
         assert!(!media_ok(&mk(false, false, 5.0), false).0);
+    }
+
+    #[test]
+    fn peticiones_ctl() {
+        let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let r = build_ctl_request(&a(&["scan", "qr", "start"])).unwrap();
+        assert_eq!(r["cmd"], "scan");
+        assert_eq!(r["mode"], "qr");
+        assert_eq!(r["action"], "start");
+        let r = build_ctl_request(&a(&["set", "brightness=10,contrast=50"])).unwrap();
+        assert_eq!(r["controls"], "brightness=10,contrast=50");
+        let r = build_ctl_request(&a(&["kinect", "tilt", "15"])).unwrap();
+        assert_eq!(r["action"], "tilt");
+        assert_eq!(r["value"], "15");
+        let r = build_ctl_request(&a(&["security", "cooldown", "12"])).unwrap();
+        assert_eq!(r["action"], "cooldown");
+        assert_eq!(r["value"], "12");
+        assert!(build_ctl_request(&a(&["inventado"])).is_err());
+        assert!(build_ctl_request(&[]).is_err());
     }
 
     #[test]
