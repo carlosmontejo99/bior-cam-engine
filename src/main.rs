@@ -411,7 +411,9 @@ fn run_record(o: &RecordOpts) -> Result<PathBuf, String> {
     if let Some(src) = &o.audio {
         ff.args(["-f", "pulse", "-i", src]);
     }
-    ff.args(["-t", &o.duration.to_string(), "-c:v", &o.encoder, "-pix_fmt", "yuv420p"]);
+    // -color_range tv: MJPEG full-range (yuvj420p) quedaria como yuvj420p pese
+    // a -pix_fmt; con tv, swscale convierte el rango y etiqueta yuv420p/tv.
+    ff.args(["-t", &o.duration.to_string(), "-c:v", &o.encoder, "-pix_fmt", "yuv420p", "-color_range", "tv"]);
     if let Some(br) = &o.bitrate {
         ff.args(["-b:v", br]);
     }
@@ -833,6 +835,8 @@ fn build_convert_args(o: &ConvertOpts) -> Vec<String> {
     }
     a.push("-pix_fmt".into());
     a.push("yuv420p".into());
+    a.push("-color_range".into());
+    a.push("tv".into());
     a.push("-tag:v".into());
     a.push(if o.encoder.starts_with("hevc") { "hvc1".into() } else { "avc1".into() });
     if let Some(p) = &o.preset {
@@ -1131,6 +1135,7 @@ mod tests {
         assert!(joined.contains("-r 60"), "{joined}");
         assert!(joined.contains("-tag:v avc1"), "{joined}");
         assert!(joined.contains("-pix_fmt yuv420p"), "{joined}");
+        assert!(joined.contains("-color_range tv"), "{joined}");
         assert!(joined.contains("-map 0:v:0") && joined.contains("-map 1:a:0"));
         assert!(joined.contains("-c:a aac") && joined.contains("-shortest"));
         assert!(joined.contains("-vf crop=iw/2:ih/2"));
