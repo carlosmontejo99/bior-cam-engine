@@ -30,6 +30,8 @@ const ALLOWED_ENCODERS: &[&str] = &["libx264", "libx265", "h264_rkmpp", "hevc_rk
 struct Device {
     index: u32,
     path: String,
+    stable_path: Option<String>,
+    capture: bool,
     name: String,
     driver: Option<String>,
     vendor: Option<String>,
@@ -65,6 +67,50 @@ fn usb_identity(dir: &Path) -> (Option<String>, Option<String>, Option<String>, 
     (read("idVendor"), read("idProduct"), read("manufacturer"), read("product"))
 }
 
+/// ¿El nodo figura como Video Capture en sus Device Caps? (misma regla que
+/// el parser Python: sección tras "Device Caps" cortada en Media Driver Info).
+fn has_video_capture(index: u32) -> bool {
+    let dev = format!("/dev/video{index}");
+    let Ok(out) = Command::new("v4l2-ctl").args(["-d", &dev, "--all"]).output() else {
+        return false;
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    let Some(pos) = text.find("Device Caps") else {
+        return false;
+    };
+    let after = &text[pos..];
+    // Corte en el primer delimitador que aparezca en el texto (como el regex Python).
+    let end = ["\nMedia Driver Info", "\nPriority", "\nVideo input", "\nFormat "]
+        .iter()
+        .filter_map(|c| after.find(c))
+        .min()
+        .unwrap_or(after.len());
+    after[..end].contains("Video Capture")
+}
+
+/// Ruta estable /dev/v4l/by-{id,path}/*video-index0 que apunta a este nodo.
+fn stable_path_for(index: u32) -> Option<String> {
+    let real = format!("/dev/video{index}");
+    let real_canon = fs::canonicalize(&real).ok()?;
+    for dir in ["/dev/v4l/by-id", "/dev/v4l/by-path"] {
+        let Ok(entries) = fs::read_dir(dir) else { continue };
+        let mut names: Vec<_> = entries.flatten().map(|e| e.path()).filter(|p| {
+            p.file_name()
+                .map(|n| n.to_string_lossy().contains("video-index0"))
+                .unwrap_or(false)
+        }).collect();
+        names.sort();
+        for link in names {
+            if let Ok(canon) = fs::canonicalize(&link) {
+                if canon == real_canon {
+                    return Some(link.to_string_lossy().to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
 fn parse_uevent(text: &str) -> BTreeMap<String, String> {
     text.lines()
         .filter_map(|l| l.split_once('='))
@@ -97,6 +143,8 @@ fn list_devices(sysfs: &Path) -> Vec<Device> {
         out.push(Device {
             index,
             path: format!("/dev/video{index}"),
+            stable_path: stable_path_for(index),
+            capture: has_video_capture(index),
             name: cam_name,
             driver: get("DRIVER").or_else(|| driver_via_sysfs(&dir)),
             vendor: get("ID_VENDOR").or_else(|| usb_manufacturer),
@@ -155,7 +203,7 @@ struct FfFormat {
     duration: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 struct ProbeReport {
     has_video: bool,
     has_audio: bool,
@@ -230,14 +278,18 @@ fn cmd_probe(args: &[String]) -> i32 {
     };
     match probe_file(Path::new(file)) {
         Ok(rep) => {
-            println!(
-                "duración={:.3}s vídeo={} {} pix_fmt={} audio={}",
-                rep.duration,
-                rep.has_video,
-                rep.video_codec.as_deref().unwrap_or("?"),
-                rep.video_pix_fmt.as_deref().unwrap_or("?"),
-                if rep.has_audio { "sí" } else { "no" }
-            );
+            if args.iter().any(|a| a == "--json") {
+                println!("{}", serde_json::to_string(&rep).unwrap_or_default());
+            } else {
+                println!(
+                    "duración={:.3}s vídeo={} {} pix_fmt={} audio={}",
+                    rep.duration,
+                    rep.has_video,
+                    rep.video_codec.as_deref().unwrap_or("?"),
+                    rep.video_pix_fmt.as_deref().unwrap_or("?"),
+                    if rep.has_audio { "sí" } else { "no" }
+                );
+            }
             match validate(&rep, require_audio, strict_pix) {
                 Ok(()) => 0,
                 Err(e) => {
@@ -251,6 +303,56 @@ fn cmd_probe(args: &[String]) -> i32 {
             2
         }
     }
+}
+
+/// Semántica exacta de `Panel._media_is_valid` del panel Python:
+/// válido si hay vídeo y duración > 0.1 s; audio ausente con require_audio
+/// sigue siendo válido pero con detalle "sin_audio".
+fn media_ok(rep: &ProbeReport, require_audio: bool) -> (bool, String) {
+    if !rep.has_video || rep.duration <= 0.1 {
+        return (false, "MP4 sin vídeo reproducible".into());
+    }
+    if require_audio && !rep.has_audio {
+        return (true, "sin_audio".into());
+    }
+    (true, String::new())
+}
+
+#[derive(Serialize)]
+struct ValidateOut {
+    ok: bool,
+    detail: String,
+    duration: f64,
+    has_video: bool,
+    has_audio: bool,
+    video_codec: Option<String>,
+    video_pix_fmt: Option<String>,
+}
+
+fn cmd_validate(args: &[String]) -> i32 {
+    let require_audio = args.iter().any(|a| a == "--require-audio");
+    let Some(file) = args.iter().find(|a| !a.starts_with("--")) else {
+        eprintln!("uso: bior-cam-engine validate <archivo> [--require-audio]  (imprime JSON)");
+        return 1;
+    };
+    let (ok, detail, rep) = match probe_file(Path::new(file)) {
+        Ok(rep) => {
+            let (ok, detail) = media_ok(&rep, require_audio);
+            (ok, detail, Some(rep))
+        }
+        Err(_) => (false, "ffprobe no pudo leer el archivo".into(), None),
+    };
+    let out = ValidateOut {
+        ok,
+        detail: detail.clone(),
+        duration: rep.as_ref().map(|r| r.duration).unwrap_or(0.0),
+        has_video: rep.as_ref().map(|r| r.has_video).unwrap_or(false),
+        has_audio: rep.as_ref().map(|r| r.has_audio).unwrap_or(false),
+        video_codec: rep.as_ref().and_then(|r| r.video_codec.clone()),
+        video_pix_fmt: rep.as_ref().and_then(|r| r.video_pix_fmt.clone()),
+    };
+    println!("{}", serde_json::to_string(&out).unwrap_or_default());
+    if ok { 0 } else { 2 }
 }
 
 // ------------------------------------------------------------------- record
@@ -387,6 +489,420 @@ fn cmd_record(args: &[String]) -> i32 {
     }
 }
 
+// -------------------------------------------------------------------- modes
+
+#[derive(Debug, Clone, Serialize)]
+struct Mode {
+    width: u32,
+    height: u32,
+    fps: u32,
+    label: String,
+}
+
+#[derive(Debug, Serialize)]
+struct ModesOut {
+    input_format: String,
+    modes: Vec<Mode>,
+}
+
+/// Réplica del parser Python de `camera_modes`: recorre los formatos de
+/// `v4l2-ctl --list-formats-ext`, elige MJPG > YUYV > GREY (o el primero) y
+/// produce modos (ancho, alto, fps máx., etiqueta) ordenados por píxeles.
+fn parse_modes(text: &str) -> ModesOut {
+    // (formato, [(tamaño, [fps...])]) preservando orden de aparición.
+    let mut formats: Vec<(String, Vec<((u32, u32), Vec<u32>)>)> = Vec::new();
+    let (mut current, mut current_size): (Option<usize>, Option<(u32, u32)>) = (None, None);
+    for line in text.lines() {
+        let t = line.trim();
+        if t.starts_with('[') {
+            if let (Some(a), Some(b)) = (t.find('\''), t.rfind('\'')) {
+                if b > a + 1 {
+                    let name = &t[a + 1..b];
+                    current = Some(match formats.iter().position(|(f, _)| f == name) {
+                        Some(i) => i,
+                        None => {
+                            formats.push((name.to_string(), Vec::new()));
+                            formats.len() - 1
+                        }
+                    });
+                    current_size = None;
+                    continue;
+                }
+            }
+        }
+        let Some(ci) = current else { continue };
+        if let Some(pos) = line.find("Size: Discrete ") {
+            let rest = &line[pos + "Size: Discrete ".len()..];
+            if let Some((w, h)) = rest.split_once('x') {
+                let wv = w.trim().parse::<u32>().unwrap_or(0);
+                let hv_str: String = h.chars().take_while(|c| c.is_ascii_digit()).collect();
+                let hv = hv_str.parse::<u32>().unwrap_or(0);
+                if wv > 0 && hv > 0 {
+                    current_size = Some((wv, hv));
+                    if !formats[ci].1.iter().any(|(s, _)| *s == (wv, hv)) {
+                        formats[ci].1.push(((wv, hv), Vec::new()));
+                    }
+                    continue;
+                }
+            }
+        }
+        if let Some(sz) = current_size {
+            if let Some(lp) = line.find('(') {
+                if let Some(rp) = line[lp..].find(" fps)") {
+                    if let Ok(v) = line[lp + 1..lp + rp].trim().parse::<f64>() {
+                        let fps = (v.round() as u32).max(1);
+                        if let Some(entry) = formats[ci].1.iter_mut().find(|(s, _)| *s == sz) {
+                            entry.1.push(fps);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let sel_idx = ["MJPG", "YUYV", "GREY"]
+        .iter()
+        .find_map(|p| formats.iter().position(|(f, _)| f == p))
+        .or_else(|| if formats.is_empty() { None } else { Some(0) });
+    let (sel_name, sizes): (String, Vec<((u32, u32), Vec<u32>)>) = match sel_idx {
+        Some(i) => (formats[i].0.clone(), formats[i].1.clone()),
+        None => (String::new(), Vec::new()),
+    };
+    let input_format: String = match sel_name.as_str() {
+        "MJPG" => "mjpeg".into(),
+        "YUYV" => "yuyv422".into(),
+        "GREY" => "gray".into(),
+        "" => "mjpeg".into(),
+        other => other.to_lowercase(),
+    };
+    ModesOut {
+        input_format,
+        modes: build_modes(&sizes),
+    }
+}
+
+fn build_modes(sizes: &[((u32, u32), Vec<u32>)]) -> Vec<Mode> {
+    let mut modes: Vec<Mode> = sizes
+        .iter()
+        .map(|((w, h), rates)| {
+            let fps = rates.iter().max().copied().unwrap_or(30);
+            let label = if (*w, *h) == (3840, 2160) {
+                format!("4K · {fps}")
+            } else {
+                format!("{h}p · {fps}")
+            };
+            Mode { width: *w, height: *h, fps, label }
+        })
+        .collect();
+    modes.sort_by(|a, b| (b.width * b.height, b.fps).cmp(&(a.width * a.height, a.fps)));
+    modes
+}
+
+fn v4l2_ctl_output(device: &str, extra: &[&str]) -> Result<String, String> {
+    let out = Command::new("v4l2-ctl")
+        .args(["-d", device])
+        .args(extra)
+        .output()
+        .map_err(|e| format!("no se pudo ejecutar v4l2-ctl: {e}"))?;
+    Ok(String::from_utf8_lossy(&out.stdout).to_string())
+}
+
+fn cmd_modes(args: &[String]) -> i32 {
+    let Some(device) = args.iter().find(|a| !a.starts_with("--")) else {
+        eprintln!("uso: bior-cam-engine modes <device> [--json]");
+        return 1;
+    };
+    let text = match v4l2_ctl_output(device, &["--list-formats-ext"]) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
+    let out = parse_modes(&text);
+    if args.iter().any(|a| a == "--json") {
+        println!("{}", serde_json::to_string(&out).unwrap_or_default());
+    } else {
+        println!("input_format={}", out.input_format);
+        for m in &out.modes {
+            println!("{}x{}@{} {}", m.width, m.height, m.fps, m.label);
+        }
+    }
+    0
+}
+
+// ---------------------------------------------------------------- controls
+
+/// Réplica del regex Python de `v4l2_control_details`: solo controles con
+/// min/max/step/default/value numéricos (los bool/menú sin rango quedan fuera).
+fn parse_controls(text: &str) -> BTreeMap<String, [i64; 5]> {
+    fn int_after(line: &str, key: &str) -> Option<i64> {
+        let pos = line.find(key)?;
+        let rest = &line[pos + key.len()..];
+        let tok: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_digit() || *c == '-')
+            .collect();
+        tok.parse().ok()
+    }
+    let mut details = BTreeMap::new();
+    for line in text.lines() {
+        let mut toks = line.split_whitespace();
+        let (Some(name), Some(id)) = (toks.next(), toks.next()) else { continue };
+        if !id.starts_with("0x")
+            || !name.chars().all(|c| c.is_alphanumeric() || c == '_')
+        {
+            continue;
+        }
+        let (Some(min), Some(max), Some(step), Some(def), Some(val)) = (
+            int_after(line, "min="),
+            int_after(line, "max="),
+            int_after(line, "step="),
+            int_after(line, "default="),
+            int_after(line, "value="),
+        ) else {
+            continue;
+        };
+        details.insert(name.to_string(), [min, max, step, def, val]);
+    }
+    details
+}
+
+fn cmd_controls(args: &[String]) -> i32 {
+    let Some(device) = args.iter().find(|a| !a.starts_with("--")) else {
+        eprintln!("uso: bior-cam-engine controls <device> [--json]");
+        return 1;
+    };
+    let text = match v4l2_ctl_output(device, &["--list-ctrls"]) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
+    let details = parse_controls(&text);
+    if args.iter().any(|a| a == "--json") {
+        println!("{}", serde_json::to_string(&details).unwrap_or_default());
+    } else {
+        for (name, v) in &details {
+            println!("{name} min={} max={} step={} default={} value={}", v[0], v[1], v[2], v[3], v[4]);
+        }
+    }
+    0
+}
+
+fn cmd_get(args: &[String]) -> i32 {
+    let (Some(device), Some(ctrl)) = (
+        args.first().filter(|a| !a.starts_with("--")),
+        args.iter().nth(1).filter(|a| !a.starts_with("--")),
+    ) else {
+        eprintln!("uso: bior-cam-engine get <device> <control>");
+        return 1;
+    };
+    let Ok(out) = Command::new("v4l2-ctl")
+        .args(["-d", device, "-C", ctrl])
+        .output()
+    else {
+        return 1;
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    match text.trim().split_once(':').and_then(|(_, v)| v.trim().parse::<i64>().ok()) {
+        Some(v) => {
+            println!("{v}");
+            0
+        }
+        None => 1,
+    }
+}
+
+fn cmd_set(args: &[String]) -> i32 {
+    let (Some(device), Some(assigns)) = (
+        args.first().filter(|a| !a.starts_with("--")),
+        args.iter().nth(1).filter(|a| !a.starts_with("--")),
+    ) else {
+        eprintln!("uso: bior-cam-engine set <device> <ctrl>=<valor>[,<ctrl>=<valor>...]");
+        return 1;
+    };
+    match Command::new("v4l2-ctl").args(["-d", device, "-c", assigns]).status() {
+        Ok(s) if s.success() => 0,
+        _ => 1,
+    }
+}
+
+// --------------------------------------------------------------------- mics
+
+#[derive(Serialize)]
+struct Mic {
+    name: String,
+    label: String,
+}
+
+fn mic_label(name: &str) -> String {
+    let low = name.to_lowercase();
+    if low.contains("emeet") {
+        "🎥 Micro de la cámara".into()
+    } else if low.contains("k66") {
+        "🎧 K66 (USB)".into()
+    } else if low.contains("es83") {
+        "🔊 Entrada integrada (OPi)".into()
+    } else {
+        format!("🎙 {}", name.rsplit('.').next().unwrap_or(name))
+    }
+}
+
+fn parse_mics(text: &str) -> Vec<Mic> {
+    let mut mics = Vec::new();
+    for line in text.lines() {
+        let parts: Vec<&str> = line.split('\t').collect();
+        if parts.len() < 2 {
+            continue;
+        }
+        let name = parts[1];
+        if name.ends_with(".monitor") {
+            continue;
+        }
+        mics.push(Mic { label: mic_label(name), name: name.to_string() });
+    }
+    mics
+}
+
+fn cmd_mics(args: &[String]) -> i32 {
+    let Ok(out) = Command::new("pactl")
+        .args(["list", "short", "sources"])
+        .output()
+    else {
+        eprintln!("no se pudo ejecutar pactl");
+        return 1;
+    };
+    let mics = parse_mics(&String::from_utf8_lossy(&out.stdout));
+    if args.iter().any(|a| a == "--json") {
+        println!("{}", serde_json::to_string(&mics).unwrap_or_default());
+    } else {
+        for m in &mics {
+            println!("{}\t{}", m.name, m.label);
+        }
+    }
+    0
+}
+
+// ------------------------------------------------------------------ convert
+
+#[derive(Debug, Clone)]
+struct ConvertOpts {
+    input: PathBuf,
+    audio: Option<PathBuf>,
+    audio_offset: f64,
+    out: PathBuf,
+    encoder: String,
+    bitrate: Option<String>,
+    fps: Option<u32>,
+    vf: Option<String>,
+    preset: Option<String>,
+}
+
+fn build_convert_args(o: &ConvertOpts) -> Vec<String> {
+    let mut a: Vec<String> = vec![
+        "-y".into(), "-v".into(), "error".into(),
+        "-i".into(), o.input.to_string_lossy().into_owned(),
+    ];
+    if let Some(wav) = &o.audio {
+        a.push("-itsoffset".into());
+        a.push(format!("{:.3}", o.audio_offset));
+        a.push("-i".into());
+        a.push(wav.to_string_lossy().into_owned());
+    }
+    a.push("-map".into());
+    a.push("0:v:0".into());
+    if o.audio.is_some() {
+        a.push("-map".into());
+        a.push("1:a:0".into());
+    }
+    a.push("-c:v".into());
+    a.push(o.encoder.clone());
+    if let Some(br) = &o.bitrate {
+        let normalized = if !br.is_empty() && br.chars().all(|c| c.is_ascii_digit()) {
+            format!("{br}M")
+        } else {
+            br.clone()
+        };
+        a.push("-b:v".into());
+        a.push(normalized);
+    }
+    if let Some(fps) = o.fps {
+        a.push("-r".into());
+        a.push(fps.to_string());
+    }
+    a.push("-pix_fmt".into());
+    a.push("yuv420p".into());
+    a.push("-tag:v".into());
+    a.push(if o.encoder.starts_with("hevc") { "hvc1".into() } else { "avc1".into() });
+    if let Some(p) = &o.preset {
+        a.push("-preset".into());
+        a.push(p.clone());
+    }
+    if let Some(vf) = &o.vf {
+        a.push("-vf".into());
+        a.push(vf.clone());
+    }
+    if o.audio.is_some() {
+        a.push("-c:a".into());
+        a.push("aac".into());
+        a.push("-b:a".into());
+        a.push("160k".into());
+        a.push("-shortest".into());
+    } else {
+        a.push("-an".into());
+    }
+    a.push("-movflags".into());
+    a.push("+faststart".into());
+    a.push(o.out.to_string_lossy().into_owned());
+    a
+}
+
+fn cmd_convert(args: &[String]) -> i32 {
+    let (Some(input), Some(out)) = (
+        opt_value(args, "--in").map(PathBuf::from),
+        opt_value(args, "--out").map(PathBuf::from),
+    ) else {
+        eprintln!("uso: bior-cam-engine convert --in <mkv> --out <mp4> --encoder <enc> [--audio <wav>] [--audio-offset <seg>] [--bitrate <n|nM>] [--fps <n>] [--vf <cadena>] [--preset <p>]");
+        return 1;
+    };
+    let encoder = opt_value(args, "--encoder").cloned().unwrap_or_else(|| "libx264".into());
+    if !ALLOWED_ENCODERS.contains(&encoder.as_str()) {
+        eprintln!("encoder no permitido: {encoder} (válidos: {})", ALLOWED_ENCODERS.join(", "));
+        return 1;
+    }
+    if !input.exists() {
+        eprintln!("entrada no existe: {}", input.display());
+        return 1;
+    }
+    if let Some(parent) = out.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let opts = ConvertOpts {
+        input,
+        audio: opt_value(args, "--audio").map(PathBuf::from),
+        audio_offset: opt_value(args, "--audio-offset").and_then(|s| s.parse().ok()).unwrap_or(0.0),
+        out,
+        encoder,
+        bitrate: opt_value(args, "--bitrate").cloned(),
+        fps: opt_value(args, "--fps").and_then(|s| s.parse().ok()),
+        vf: opt_value(args, "--vf").cloned(),
+        preset: opt_value(args, "--preset").cloned(),
+    };
+    let argv = build_convert_args(&opts);
+    match Command::new("ffmpeg").args(&argv).status() {
+        Ok(s) if s.success() => 0,
+        Ok(s) => {
+            eprintln!("ffmpeg (convert) terminó con {s}");
+            1
+        }
+        Err(e) => {
+            eprintln!("no se pudo ejecutar ffmpeg: {e}");
+            1
+        }
+    }
+}
+
 // ------------------------------------------------------------------- doctor
 
 fn which(cmd: &str) -> Option<PathBuf> {
@@ -443,7 +959,12 @@ fn usage() {
          \n\
          USO:\n\
          \x20 devices [--json]\n\
-         \x20 probe <archivo> [--require-audio] [--strict-pix]\n\
+         \x20 modes <device> [--json]\n\
+         \x20 controls <device> [--json] | get <device> <control> | set <device> <ctrl>=<valor>[,...]\n\
+         \x20 mics [--json]\n\
+         \x20 probe <archivo> [--require-audio] [--strict-pix] [--json]\n\
+         \x20 validate <archivo> [--require-audio]   (JSON, semántica _media_is_valid)\n\
+         \x20 convert --in <mkv> --out <mp4> --encoder <enc> [--audio <wav>] [--audio-offset <seg>] [--bitrate <n>] [--fps <n>] [--vf <cadena>] [--preset <p>]\n\
          \x20 record --out <mp4> --duration <seg> [--device /dev/video0] [--size 1920x1080] [--fps 30] [--encoder libx264|libx265|h264_rkmpp|hevc_rkmpp] [--bitrate 8M] [--audio <fuente-pulse>]\n\
          \x20 doctor\n\
          \n\
@@ -455,7 +976,14 @@ fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let code = match args.first().map(|s| s.as_str()) {
         Some("devices") => cmd_devices(&args[1..]),
+        Some("modes") => cmd_modes(&args[1..]),
+        Some("controls") => cmd_controls(&args[1..]),
+        Some("get") => cmd_get(&args[1..]),
+        Some("set") => cmd_set(&args[1..]),
+        Some("mics") => cmd_mics(&args[1..]),
         Some("probe") => cmd_probe(&args[1..]),
+        Some("validate") => cmd_validate(&args[1..]),
+        Some("convert") => cmd_convert(&args[1..]),
         Some("record") => cmd_record(&args[1..]),
         Some("doctor") => cmd_doctor(),
         Some("-h") | Some("--help") | Some("help") => {
@@ -521,5 +1049,102 @@ mod tests {
         assert_eq!(devs[0].path, "/dev/video0");
         assert_eq!(devs[0].name, "EMEET SmartCam S600");
         assert_eq!(devs[0].model_id.as_deref(), Some("00ad"));
+    }
+
+    #[test]
+    fn parsea_modes_real() {
+        let text = "\
+\t[0]: 'MJPG' (Motion-JPEG, compressed)\n\
+\t\tSize: Discrete 1920x1080\n\
+\t\t\tInterval: Discrete 0.033s (30.000 fps)\n\
+\t\tSize: Discrete 640x480\n\
+\t\t\tInterval: Discrete 0.033s (30.000 fps)\n\
+\t\t\tInterval: Discrete 0.067s (15.000 fps)\n\
+\t[1]: 'YUYV' (YUYV 4:2:2)\n\
+\t\tSize: Discrete 1920x1080\n\
+\t\t\tInterval: Discrete 0.200s (5.000 fps)\n";
+        let out = parse_modes(text);
+        assert_eq!(out.input_format, "mjpeg");
+        assert_eq!(out.modes.len(), 2);
+        assert_eq!((out.modes[0].width, out.modes[0].height, out.modes[0].fps), (1920, 1080, 30));
+        assert_eq!(out.modes[0].label, "1080p · 30");
+        assert_eq!(out.modes[1].fps, 30); // máx entre 30 y 15
+    }
+
+    #[test]
+    fn parsea_controles_real() {
+        let text = "\
+                     brightness 0x00980900 (int)    : min=-64 max=64 step=1 default=0 value=0 flags=has-min-max\n\
+                    white_balance_automatic 0x0098090c (bool)   : default=1 value=1\n\
+                            gamma 0x00980910 (int)    : min=100 max=500 step=1 default=300 value=300 flags=has-min-max\n\
+\t\t\t\t0: Disabled\n";
+        let d = parse_controls(text);
+        assert_eq!(d["brightness"], [-64, 64, 1, 0, 0]);
+        assert_eq!(d["gamma"], [100, 500, 1, 300, 300]);
+        assert!(!d.contains_key("white_balance_automatic"));
+        assert_eq!(d.len(), 2);
+    }
+
+    #[test]
+    fn parsea_mics_real() {
+        let text = "58\talsa_output.pci.monitor\tPipeWire\ts32le 2ch 48000Hz\tRUNNING\n\
+                    59\talsa_input.pci-0000_00_1f.3.analog-stereo\tPipeWire\ts32le 2ch 48000Hz\tSUSPENDED\n\
+                    60\talsa_input.usb-EMEET_S600-02.analog-stereo\tPipeWire\ts16le 1ch 16000Hz\tIDLE\n";
+        let mics = parse_mics(text);
+        assert_eq!(mics.len(), 2); // el monitor queda fuera
+        assert_eq!(mics[0].label, "🎙 analog-stereo");
+        assert_eq!(mics[1].label, "🎥 Micro de la cámara");
+    }
+
+    #[test]
+    fn media_ok_semantica_panel() {
+        let mk = |has_video: bool, has_audio: bool, duration: f64| ProbeReport {
+            has_video,
+            has_audio,
+            video_codec: Some("h264".into()),
+            video_pix_fmt: Some("yuv420p".into()),
+            duration,
+        };
+        assert_eq!(media_ok(&mk(true, true, 5.0), true), (true, String::new()));
+        assert_eq!(media_ok(&mk(true, false, 5.0), true).1, "sin_audio");
+        assert!(!media_ok(&mk(true, false, 0.05), false).0); // <= 0.1 s no vale
+        assert!(!media_ok(&mk(false, false, 5.0), false).0);
+    }
+
+    #[test]
+    fn args_convert_mirror_python() {
+        let o = ConvertOpts {
+            input: PathBuf::from("/tmp/rec.mkv"),
+            audio: Some(PathBuf::from("/tmp/rec.wav")),
+            audio_offset: 0.25,
+            out: PathBuf::from("/tmp/rec.procesando.mp4"),
+            encoder: "h264_rkmpp".into(),
+            bitrate: Some("6".into()),
+            fps: Some(60),
+            vf: Some("crop=iw/2:ih/2".into()),
+            preset: None,
+        };
+        let a = build_convert_args(&o);
+        let joined = a.join(" ");
+        assert!(joined.contains("-c:v h264_rkmpp"), "{joined}");
+        assert!(joined.contains("-b:v 6M"), "{joined}");
+        assert!(joined.contains("-r 60"), "{joined}");
+        assert!(joined.contains("-tag:v avc1"), "{joined}");
+        assert!(joined.contains("-pix_fmt yuv420p"), "{joined}");
+        assert!(joined.contains("-map 0:v:0") && joined.contains("-map 1:a:0"));
+        assert!(joined.contains("-c:a aac") && joined.contains("-shortest"));
+        assert!(joined.contains("-vf crop=iw/2:ih/2"));
+        assert!(joined.contains("-itsoffset 0.250"));
+
+        let mut o2 = o.clone();
+        o2.audio = None;
+        o2.encoder = "hevc_rkmpp".into();
+        o2.bitrate = None;
+        o2.fps = None;
+        o2.vf = None;
+        let a2 = build_convert_args(&o2).join(" ");
+        assert!(a2.contains("-tag:v hvc1"), "{a2}");
+        assert!(a2.contains("-an"), "{a2}");
+        assert!(!a2.contains("-b:v"), "{a2}");
     }
 }
