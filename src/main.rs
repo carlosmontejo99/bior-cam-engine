@@ -25,6 +25,8 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+mod enf;
+
 const SYSFS_VIDEO: &str = "/sys/class/video4linux";
 const ALLOWED_ENCODERS: &[&str] = &["libx264", "libx265", "h264_rkmpp", "hevc_rkmpp"];
 
@@ -1220,6 +1222,7 @@ fn main() {
         Some("record") => cmd_record(&args[1..]),
         Some("photo") => cmd_photo(&args[1..]),
         Some("ctl") => cmd_ctl(&args[1..]),
+        Some("enf") => enf::cmd_enf(&args[1..]),
         Some("doctor") => cmd_doctor(),
         Some("-h") | Some("--help") | Some("help") => {
             usage();
