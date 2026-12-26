@@ -200,6 +200,8 @@ struct FfStream {
     codec_type: Option<String>,
     codec_name: Option<String>,
     pix_fmt: Option<String>,
+    width: Option<u32>,
+    height: Option<u32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -213,6 +215,8 @@ struct ProbeReport {
     has_audio: bool,
     video_codec: Option<String>,
     video_pix_fmt: Option<String>,
+    video_width: Option<u32>,
+    video_height: Option<u32>,
     duration: f64,
 }
 
@@ -250,6 +254,8 @@ fn parse_probe_json(text: &str) -> Result<ProbeReport, String> {
         has_audio,
         video_codec: video.and_then(|v| v.codec_name.clone()),
         video_pix_fmt: video.and_then(|v| v.pix_fmt.clone()),
+        video_width: video.and_then(|v| v.width),
+        video_height: video.and_then(|v| v.height),
         duration,
     })
 }
@@ -331,6 +337,8 @@ struct ValidateOut {
     has_audio: bool,
     video_codec: Option<String>,
     video_pix_fmt: Option<String>,
+    video_width: Option<u32>,
+    video_height: Option<u32>,
 }
 
 fn cmd_validate(args: &[String]) -> i32 {
@@ -354,6 +362,8 @@ fn cmd_validate(args: &[String]) -> i32 {
         has_audio: rep.as_ref().map(|r| r.has_audio).unwrap_or(false),
         video_codec: rep.as_ref().and_then(|r| r.video_codec.clone()),
         video_pix_fmt: rep.as_ref().and_then(|r| r.video_pix_fmt.clone()),
+        video_width: rep.as_ref().and_then(|r| r.video_width),
+        video_height: rep.as_ref().and_then(|r| r.video_height),
     };
     println!("{}", serde_json::to_string(&out).unwrap_or_default());
     if ok { 0 } else { 2 }
@@ -371,6 +381,7 @@ struct RecordOpts {
     encoder: String,
     bitrate: Option<String>,
     audio: Option<String>,
+    format: Option<String>,
 }
 
 fn runstatus(cmd: &mut Command, what: &str) -> Result<(), String> {
@@ -410,8 +421,15 @@ fn run_record(o: &RecordOpts) -> Result<PathBuf, String> {
     };
 
     // 1) Grabar a MKV temporal (MJPEG de la cámara -> encoder elegido, yuv420p).
+    // Sin -input_format, ffmpeg usa YUYV por defecto y en cámaras como la
+    // EMEET S600 cae silenciosamente a 640x480; autodetectamos MJPG.
+    let input_format = o.format.clone().or_else(|| auto_input_format(&o.device));
     let mut ff = Command::new("ffmpeg");
-    ff.args(["-nostdin", "-y", "-v", "error", "-f", "v4l2", "-video_size", &o.size, "-framerate", &o.fps.to_string(), "-i", &o.device]);
+    ff.args(["-nostdin", "-y", "-v", "error", "-f", "v4l2"]);
+    if let Some(fmt) = &input_format {
+        ff.args(["-input_format", fmt]);
+    }
+    ff.args(["-video_size", &o.size, "-framerate", &o.fps.to_string(), "-i", &o.device]);
     if let Some(src) = &o.audio {
         ff.args(["-f", "pulse", "-i", src]);
     }
@@ -465,7 +483,7 @@ fn cmd_record(args: &[String]) -> i32 {
     let out = opt_value(args, "--out").map(PathBuf::from);
     let duration = opt_value(args, "--duration").and_then(|s| s.parse::<u64>().ok());
     let (Some(out), Some(duration)) = (out, duration) else {
-        eprintln!("uso: bior-cam-engine record --out <mp4> --duration <seg> [--device /dev/video0] [--size 1920x1080] [--fps 30] [--encoder libx264] [--bitrate 8M] [--audio <fuente-pulse>]");
+        eprintln!("uso: bior-cam-engine record --out <mp4> --duration <seg> [--device /dev/video0] [--size 1920x1080] [--fps 30] [--encoder libx264] [--bitrate 8M] [--audio <fuente-pulse>] [--format mjpeg|yuyv422|gray]");
         return 1;
     };
     let encoder = opt_value(args, "--encoder").cloned().unwrap_or_else(|| "libx264".into());
@@ -482,6 +500,7 @@ fn cmd_record(args: &[String]) -> i32 {
         encoder,
         bitrate: opt_value(args, "--bitrate").cloned(),
         audio: opt_value(args, "--audio").cloned(),
+        format: opt_value(args, "--format").cloned(),
     };
     match run_record(&opts) {
         Ok(p) => {
@@ -913,22 +932,43 @@ fn cmd_convert(args: &[String]) -> i32 {
 
 // -------------------------------------------------------------------- photo
 
+/// Formato de entrada preferido de la cámara (MJPG > YUYV > GREY), igual que
+/// el panel: sin `-input_format mjpeg` cámaras como la EMEET S600 negocian
+/// YUYV y ffmpeg cae a 640x480 aunque se pidan 4K/60 fps.
+fn auto_input_format(device: &str) -> Option<String> {
+    let text = v4l2_ctl_output(device, &["--list-formats-ext"]).ok()?;
+    for (fourcc, ff_fmt) in [("'MJPG'", "mjpeg"), ("'YUYV'", "yuyv422"), ("'GREY'", "gray")] {
+        if text.contains(fourcc) {
+            return Some(ff_fmt.to_string());
+        }
+    }
+    None
+}
+
 fn cmd_photo(args: &[String]) -> i32 {
     let Some(out) = opt_value(args, "--out") else {
-        eprintln!("uso: bior-cam-engine photo --out <archivo.jpg> [--device /dev/video0] [--size 1920x1080] [--fps 30] [--quality 2]");
+        eprintln!("uso: bior-cam-engine photo --out <archivo.jpg> [--device /dev/video0] [--size 1920x1080] [--fps 30] [--quality 2] [--format mjpeg|yuyv422|gray]");
         return 1;
     };
     let device = opt_value(args, "--device").cloned().unwrap_or_else(|| "/dev/video0".into());
     let size = opt_value(args, "--size").cloned().unwrap_or_else(|| "1920x1080".into());
     let fps = opt_value(args, "--fps").cloned().unwrap_or_else(|| "30".into());
     let quality = opt_value(args, "--quality").cloned().unwrap_or_else(|| "2".into());
+    let input_format = opt_value(args, "--format")
+        .cloned()
+        .or_else(|| auto_input_format(&device));
     if let Some(parent) = Path::new(out).parent() {
         let _ = fs::create_dir_all(parent);
     }
     let _ = fs::remove_file(out);
-    let status = Command::new("ffmpeg")
+    let mut ff = Command::new("ffmpeg");
+    ff.args(["-nostdin", "-y", "-v", "error", "-f", "v4l2"]);
+    if let Some(fmt) = &input_format {
+        ff.args(["-input_format", fmt]);
+    }
+    let status = ff
         .args([
-            "-nostdin", "-y", "-v", "error", "-f", "v4l2", "-video_size", &size, "-framerate", &fps,
+            "-video_size", &size, "-framerate", &fps,
             "-i", &device, "-frames:v", "1", "-q:v", &quality, out,
         ])
         .status();
@@ -1133,8 +1173,8 @@ fn usage() {
          \x20 probe <archivo> [--require-audio] [--strict-pix] [--json]\n\
          \x20 validate <archivo> [--require-audio]   (JSON, semántica _media_is_valid)\n\
          \x20 convert --in <mkv> --out <mp4> --encoder <enc> [--audio <wav>] [--audio-offset <seg>] [--bitrate <n>] [--fps <n>] [--vf <cadena>] [--preset <p>]\n\
-         \x20 record --out <mp4> --duration <seg> [--device /dev/video0] [--size 1920x1080] [--fps 30] [--encoder libx264|libx265|h264_rkmpp|hevc_rkmpp] [--bitrate 8M] [--audio <fuente-pulse>]\n\
-         \x20 photo --out <archivo.jpg> [--device /dev/video0] [--size 1920x1080] [--fps 30] [--quality 2]\n\
+         \x20 record --out <mp4> --duration <seg> [--device /dev/video0] [--size 1920x1080] [--fps 30] [--encoder libx264|libx265|h264_rkmpp|hevc_rkmpp] [--bitrate 8M] [--audio <fuente-pulse>] [--format mjpeg|yuyv422|gray]\n\
+         \x20 photo --out <archivo.jpg> [--device /dev/video0] [--size 1920x1080] [--fps 30] [--quality 2] [--format mjpeg|yuyv422|gray]\n\
          \x20 ctl <comando> [args]      controla la app abierta al 100% (o como bior-cam-ctl ...)\n\
          \x20     status | devices | modes | controls | get <c> | set <c>=<v>[,..] | device <i|texto> | resolution <i|etiqueta>\n\
          \x20     photo | record start|stop|status | zoom <0..100> | effect <i|nombre> | mirror on|off | grid <i>\n\
@@ -1213,10 +1253,11 @@ mod tests {
 
     #[test]
     fn valida_probe_json() {
-        let json = r#"{"streams":[{"codec_type":"video","codec_name":"h264","pix_fmt":"yuv420p"},{"codec_type":"audio","codec_name":"aac"}],"format":{"duration":"12.500000"}}"#;
+        let json = r#"{"streams":[{"codec_type":"video","codec_name":"h264","pix_fmt":"yuv420p","width":1920,"height":1080},{"codec_type":"audio","codec_name":"aac"}],"format":{"duration":"12.500000"}}"#;
         let rep = parse_probe_json(json).unwrap();
         assert!(rep.has_video && rep.has_audio);
         assert_eq!(rep.duration, 12.5);
+        assert_eq!((rep.video_width, rep.video_height), (Some(1920), Some(1080)));
         assert!(validate(&rep, true, true).is_ok());
 
         let bad = r#"{"streams":[{"codec_type":"video","codec_name":"mjpeg","pix_fmt":"yuvj422p"}],"format":{"duration":"0"}}"#;
@@ -1295,6 +1336,8 @@ mod tests {
             has_audio,
             video_codec: Some("h264".into()),
             video_pix_fmt: Some("yuv420p".into()),
+            video_width: Some(640),
+            video_height: Some(480),
             duration,
         };
         assert_eq!(media_ok(&mk(true, true, 5.0), true), (true, String::new()));
