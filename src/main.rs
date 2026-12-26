@@ -1064,6 +1064,7 @@ fn build_ctl_request(args: &[String]) -> Result<serde_json::Value, String> {
                 _ => json!({"cmd": "kinect", "action": act}),
             }
         }
+        "enf" => json!({"cmd": "enf", "action": g(0)}),
         other => return Err(format!("comando ctl desconocido: {other}")),
     };
     Ok(v)

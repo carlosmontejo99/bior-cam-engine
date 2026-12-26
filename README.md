@@ -72,3 +72,14 @@ cp target/release/bior-cam-engine ~/.local/bin/
   `build_appimage.sh` bundlea el binario cuando está disponible; sin él, la
   AppImage sigue funcionando solo-Python (caso CI).
 - Build ARM64 (Orange Pi): pendiente (nativo en la Pi o cross).
+
+## Análisis ENF (`enf`)
+
+`bior-cam-engine enf analyze <archivo> [--out <sidecar.json>] [--video <mp4>] [--nominal-hz 60] [--harmonics 60,120,180,240] [--quiet]`
+`bior-cam-engine enf compare <a.enf.json> <b.enf.json> [--out cmp.json]`
+
+Analizador ENF en Rust puro (sin dependencias nuevas): FFT radix-2 propia,
+TRaz de red 60 Hz México y armónicos 60/120/180/240 Hz (banda ±0.5 Hz),
+estados `ok`/`insufficient_signal`/`no_audio`/`error`, discontinuidades
+`review_only`, bootstrap de bloques móviles y comparación cruzada con lag.
+No estima fecha ni autenticidad sin base histórica local.
