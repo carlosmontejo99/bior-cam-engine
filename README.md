@@ -19,14 +19,14 @@ bior-cam-engine controls /dev/video1 [--json]       # rangos V4L2 min/max/step/d
 bior-cam-engine get /dev/video1 brightness
 bior-cam-engine set /dev/video1 brightness=0,contrast=50
 bior-cam-engine mics [--json]                       # fuentes PulseAudio/PipeWire (sin monitores)
-bior-cam-engine probe archivo.mp4 --strict-pix [--require-audio] [--json]
+bior-cam-engine probe archivo.mp4 --strict-pix [--require-audio] [--json]   # incluye video_width/video_height
 bior-cam-engine validate archivo.mp4 [--require-audio]   # JSON, semántica _media_is_valid
 bior-cam-engine convert --in rec.mkv --out rec.procesando.mp4 --encoder h264_rkmpp \
     [--audio rec.wav] [--audio-offset 0.25] [--bitrate 6] [--fps 60] [--vf <cadena>] [--preset veryfast]
 bior-cam-engine record --out ~/Vídeos/Camera/clip.mp4 --duration 10 \
     [--device /dev/video1] [--size 1920x1080] [--fps 30] \
-    [--encoder libx264] [--bitrate 8M] [--audio <fuente-pulse>]
-bior-cam-engine photo --out foto.jpg [--device /dev/video1] [--size 640x480] [--fps 15] [--quality 2]
+    [--encoder libx264] [--bitrate 8M] [--audio <fuente-pulse>] [--format mjpeg|yuyv422|gray]
+bior-cam-engine photo --out foto.jpg [--device /dev/video1] [--size 640x480] [--fps 15] [--quality 2] [--format mjpeg|yuyv422|gray]
 bior-cam-engine doctor                  # verifica herramientas del sistema
 ```
 
