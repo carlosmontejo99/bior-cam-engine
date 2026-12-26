@@ -411,7 +411,7 @@ fn run_record(o: &RecordOpts) -> Result<PathBuf, String> {
 
     // 1) Grabar a MKV temporal (MJPEG de la cámara -> encoder elegido, yuv420p).
     let mut ff = Command::new("ffmpeg");
-    ff.args(["-y", "-v", "error", "-f", "v4l2", "-video_size", &o.size, "-framerate", &o.fps.to_string(), "-i", &o.device]);
+    ff.args(["-nostdin", "-y", "-v", "error", "-f", "v4l2", "-video_size", &o.size, "-framerate", &o.fps.to_string(), "-i", &o.device]);
     if let Some(src) = &o.audio {
         ff.args(["-f", "pulse", "-i", src]);
     }
@@ -440,7 +440,7 @@ fn run_record(o: &RecordOpts) -> Result<PathBuf, String> {
 
     // 3) Remux a MP4 +faststart en *.procesando.mp4, validar y renombrar atómico.
     let mut ff2 = Command::new("ffmpeg");
-    ff2.args(["-y", "-v", "error", "-i"]).arg(&tmp_mkv)
+    ff2.args(["-nostdin", "-y", "-v", "error", "-i"]).arg(&tmp_mkv)
         .args(["-map", "0", "-c", "copy", "-movflags", "+faststart"])
         .arg(&procesando);
     if let Err(e) = runstatus(&mut ff2, "ffmpeg (remux MP4)") {
@@ -807,7 +807,7 @@ struct ConvertOpts {
 
 fn build_convert_args(o: &ConvertOpts) -> Vec<String> {
     let mut a: Vec<String> = vec![
-        "-y".into(), "-v".into(), "error".into(),
+        "-nostdin".into(), "-y".into(), "-v".into(), "error".into(),
         "-i".into(), o.input.to_string_lossy().into_owned(),
     ];
     if let Some(wav) = &o.audio {
@@ -928,7 +928,7 @@ fn cmd_photo(args: &[String]) -> i32 {
     let _ = fs::remove_file(out);
     let status = Command::new("ffmpeg")
         .args([
-            "-y", "-v", "error", "-f", "v4l2", "-video_size", &size, "-framerate", &fps,
+            "-nostdin", "-y", "-v", "error", "-f", "v4l2", "-video_size", &size, "-framerate", &fps,
             "-i", &device, "-frames:v", "1", "-q:v", &quality, out,
         ])
         .status();
