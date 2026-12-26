@@ -39,8 +39,9 @@ B.I.O.R. Cam y expone el 100% de sus funciones: `status`, `devices`, `modes`,
 `effect`, `mirror`, `grid`, `timestamp`, `bitrate`, `mic`, `photo_quality`,
 `timer`, `codec`, `duration`, `preset`, `fullscreen`, `open`, `settings`,
 `scan <qr|doc> start|stop|capture|save|discard|copy|open-url|save-qr|result`,
-`security on|off|status|sens|cooldown`, `kinect status|on|off|tilt|led|view|
-tracking|snapshot`, `quit`. Respuesta JSON por stdout; exit 0 si `ok=true`.
+`security on|off|status|sens|cooldown`, `kinect status|on|off|tilt|up|down|
+led|view|tracking|snapshot`, `quit`. Respuesta JSON por stdout; exit 0 si `ok=true`.
+`kinect up [deg]` / `kinect down [deg]` mueven el motor ±5° por defecto (rango ±27°).
 
 Salida: `0` ok · `1` error · `2` sonda inválida · `3` grabación fallida.
 `record` graba a un MKV temporal, lo valida con ffprobe (vídeo, duración,
