@@ -861,7 +861,10 @@ fn build_convert_args(o: &ConvertOpts) -> Vec<String> {
     a.push("-color_range".into());
     a.push("tv".into());
     a.push("-tag:v".into());
-    a.push(if o.encoder.starts_with("hevc") { "hvc1".into() } else { "avc1".into() });
+    // H.265/HEVC (hevc_rkmpp, libx265) exige hvc1; libx264/avc usa avc1.
+    // (libx265 no empieza por "hevc": el tag avc1 hacía fallar el MP4.)
+    let is_hevc = o.encoder.starts_with("hevc") || o.encoder.contains("265");
+    a.push(if is_hevc { "hvc1".into() } else { "avc1".into() });
     if let Some(p) = &o.preset {
         a.push("-preset".into());
         a.push(p.clone());
@@ -1407,5 +1410,14 @@ mod tests {
         assert!(a2.contains("-tag:v hvc1"), "{a2}");
         assert!(a2.contains("-an"), "{a2}");
         assert!(!a2.contains("-b:v"), "{a2}");
+        // libx265 también es HEVC y necesita hvc1 (antes ponía avc1 y fallaba).
+        o2.encoder = "libx265".into();
+        let a3 = build_convert_args(&o2).join(" ");
+        assert!(a3.contains("-tag:v hvc1"), "{a3}");
+        let mut o4 = o.clone();
+        o4.encoder = "libx264".into();
+        o4.audio = None;
+        let a4 = build_convert_args(&o4).join(" ");
+        assert!(a4.contains("-tag:v avc1"), "{a4}");
     }
 }
