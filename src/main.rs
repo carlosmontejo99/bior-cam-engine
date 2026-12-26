@@ -1012,7 +1012,7 @@ fn build_ctl_request(args: &[String]) -> Result<serde_json::Value, String> {
         "kinect" => {
             let act = g(0).to_lowercase();
             match act.as_str() {
-                "tilt" | "led" | "view" | "mode" | "tracking" => {
+                "tilt" | "led" | "view" | "mode" | "tracking" | "up" | "down" => {
                     json!({"cmd": "kinect", "action": act, "value": g(1)})
                 }
                 "snapshot" => json!({"cmd": "kinect", "action": "snapshot", "path": g(1)}),
@@ -1142,7 +1142,7 @@ fn usage() {
          \x20     preset lowlight|reset | fullscreen on|off|toggle | open photos|videos | settings save\n\
          \x20     scan <qr|doc> start|stop|capture|save|discard|copy|open-url|save-qr|result\n\
          \x20     security on|off|status|sens <n>|cooldown <s>\n\
-         \x20     kinect status|on|off|tilt <deg>|led <i|nombre>|view <rgb|ir|depth|split|pip>|tracking on|off|snapshot [ruta]\n\
+         \x20     kinect status|on|off|tilt <deg>|up [deg]|down [deg]|led <i|nombre>|view <rgb|ir|depth|split|pip>|tracking on|off|snapshot [ruta]\n\
          \x20     quit\n\
          \x20 doctor\n\
          \n\
@@ -1318,6 +1318,12 @@ mod tests {
         let r = build_ctl_request(&a(&["security", "cooldown", "12"])).unwrap();
         assert_eq!(r["action"], "cooldown");
         assert_eq!(r["value"], "12");
+        let r = build_ctl_request(&a(&["kinect", "up", "7"])).unwrap();
+        assert_eq!(r["action"], "up");
+        assert_eq!(r["value"], "7");
+        let r = build_ctl_request(&a(&["kinect", "down"])).unwrap();
+        assert_eq!(r["action"], "down");
+        assert_eq!(r["value"], "");
         assert!(build_ctl_request(&a(&["inventado"])).is_err());
         assert!(build_ctl_request(&[]).is_err());
     }
